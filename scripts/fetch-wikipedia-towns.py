@@ -5,6 +5,12 @@
 
   python3 scripts/fetch-wikipedia-towns.py            # 全458駅
   python3 scripts/fetch-wikipedia-towns.py osaki ...  # 指定した駅だけ
+  python3 scripts/fetch-wikipedia-towns.py --area miyanomae ...  # 駅のまわりの町の記事も取る
+
+駅の記事と駅名の町の記事だけでは、街の特色が2個以下の駅が62あった（都電荒川線の停留場、
+水道橋、大門など。記事が駅の構造と所在地だけで、町の記事も無い）。--area を付けると、
+駅から600m以内にある町（国土交通省の位置参照情報の町丁目の代表点）を近い順に数え、
+多い町から3つまで、その町の記事も取る。宮ノ前停留場なら西尾久と東尾久の記事になる。
 
 出力: .cache/wikipedia/{slug}.json（gitignore 済み）
 
@@ -160,15 +166,71 @@ def town_page(st):
     return None
 
 
+ISJ = os.path.join(ROOT, "data", "poi", "isj-13000.zip")
+ISJ_URL = "https://nlftp.mlit.go.jp/isj/dls/data/19.0b/13000-19.0b.zip"
+AREA_M = 600
+AREA_MAX = 3
+
+
+def nearby_towns(st, _cache={}):
+    """駅から AREA_M 以内にある町の名前（丁目を外したもの）を、代表点の多い順に返す"""
+    import csv
+    import io
+    import math
+    import zipfile
+    if "rows" not in _cache:
+        if not os.path.exists(ISJ):
+            os.makedirs(os.path.dirname(ISJ), exist_ok=True)
+            urllib.request.urlretrieve(ISJ_URL, ISJ)
+        z = zipfile.ZipFile(ISJ)
+        name = next(n for n in z.namelist() if n.endswith(".csv"))
+        _cache["rows"] = [
+            (float(r["緯度"]), float(r["経度"]), r["市区町村名"],
+             re.sub(r"[一二三四五六七八九十]+丁目$", "", r["大字町丁目名"]))
+            for r in csv.DictReader(io.StringIO(z.read(name).decode("cp932")))]
+    lat, lon = st["lat"], st["lon"]
+    count = {}
+    for la, lo, ward, town in _cache["rows"]:
+        d = math.hypot((la - lat) * 111000, (lo - lon) * 111000 * math.cos(math.radians(lat)))
+        if d <= AREA_M:
+            count[(town, ward)] = count.get((town, ward), 0) + 1
+    return [k for k, _ in sorted(count.items(), key=lambda kv: -kv[1])]
+
+
+def area_pages(st, taken):
+    out = []
+    for town, ward in nearby_towns(st):
+        if len(out) >= AREA_MAX:
+            break
+        for title in (f"{town} ({ward})", f"{town} (東京都)", town):
+            p = page(title)
+            if p and in_tokyo(p, ward) and not p["title"].endswith("駅") and p["title"] not in taken:
+                out.append(p)
+                taken.add(p["title"])
+                break
+    return out
+
+
 def main():
     roster = json.load(open(ROSTER, encoding="utf-8"))
-    only = set(sys.argv[1:])
+    args = sys.argv[1:]
+    area = "--area" in args
+    only = set(a for a in args if a != "--area")
     os.makedirs(OUT, exist_ok=True)
     for n, st in enumerate(roster, 1):
         if only and st["slug"] not in only:
             continue
         path = os.path.join(OUT, f"{st['slug']}.json")
         if os.path.exists(path):
+            rec = json.load(open(path, encoding="utf-8"))
+            if area and not any(x["kind"] == "area" for x in rec["pages"]):
+                taken = {x["title"] for x in rec["pages"]}
+                for p in area_pages(st, taken):
+                    rec["pages"].append({"kind": "area", "title": p["title"], "url": p["fullurl"],
+                                         "text": sections(p.get("extract", ""))})
+                json.dump(rec, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+                print(f"[{n}/{len(roster)}] {st['nameJa']}（まわりの町）: "
+                      + ", ".join(x["title"] for x in rec["pages"] if x["kind"] == "area"), flush=True)
             continue
         rec = {"slug": st["slug"], "name": st["nameJa"], "ward": st["wardNameJa"],
                "retrievedAt": time.strftime("%Y-%m-%d"), "pages": []}
@@ -179,6 +241,11 @@ def main():
                     "kind": kind, "title": p["title"], "url": p["fullurl"],
                     "text": sections(p.get("extract", "")),
                 })
+        if area:
+            taken = {x["title"] for x in rec["pages"]}
+            for p in area_pages(st, taken):
+                rec["pages"].append({"kind": "area", "title": p["title"], "url": p["fullurl"],
+                                     "text": sections(p.get("extract", ""))})
         json.dump(rec, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
         print(f"[{n}/{len(roster)}] {st['nameJa']}: "
               + (", ".join(x["title"] for x in rec["pages"]) or "見つからず"), flush=True)
